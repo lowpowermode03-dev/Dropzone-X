@@ -7,9 +7,9 @@ import { SoloSocket } from './solo.js';
 const $ = (id) => document.getElementById(id);
 const RARITY_COLORS = ['#b1b1b1', '#60aa3c', '#4d8fd1', '#b04dd1', '#e8a33d'];
 const RARITY_NAMES = ['Common', 'Uncommon', 'Rare', 'Epic', 'Legendary'];
-const WEAPON_ICONS = { pickaxe: '⛏️', pistol: '🔫', smg: '💨', ar: '🎯', shotgun: '💥', sniper: '🔭', lmg: '🔥' };
+const WEAPON_ICONS = { pickaxe: '⛏️', pistol: '🔫', smg: '💨', ar: '🎯', shotgun: '💥', sniper: '🔭', lmg: '🔥', burst: '🎯', revolver: '🤠', pump: '💥', dmr: '🔭', har: '🎯', tsmg: '💨', hshot: '💥', ssniper: '🔭' };
 const ITEM_ICONS = { shield_small: '🧪', shield_big: '🛡️', medkit: '❤️', bandage: '🩹', ammo_light: '•', ammo_medium: '•', ammo_heavy: '•', ammo_shells: '•', wood: '🪵', stone: '🧱', metal: '🔩' };
-const AMMO_FOR = { pistol: 'light', smg: 'light', ar: 'medium', lmg: 'medium', sniper: 'heavy', shotgun: 'shells', burst: 'medium', revolver: 'heavy', pump: 'shells', dmr: 'heavy' };
+const AMMO_FOR = { pistol: 'light', smg: 'light', ar: 'medium', lmg: 'medium', sniper: 'heavy', shotgun: 'shells', burst: 'medium', revolver: 'heavy', pump: 'shells', dmr: 'heavy', har: 'medium', tsmg: 'light', hshot: 'shells', ssniper: 'heavy' };
 const AMMO_NAMES = { light: 'Light', medium: 'Medium', heavy: 'Heavy', shells: 'Shells' };
 
 let token = localStorage.getItem('fortworld_token') || null;
@@ -367,7 +367,7 @@ function renderShop(lb) {
   });
 }
 
-$('btnPlay').onclick = () => { socket && socket.emit('queue'); $('btnPlay').classList.add('hidden'); $('queueBox').classList.remove('hidden'); };
+$('btnPlay').onclick = () => { socket && socket.emit('queue', { mode: ($('modeSelect') || {}).value || 'solo' }); $('btnPlay').classList.add('hidden'); $('queueBox').classList.remove('hidden'); };
 $('btnCancelQueue').onclick = () => { socket && socket.emit('leaveQueue'); $('btnPlay').classList.remove('hidden'); $('queueBox').classList.add('hidden'); };
 
 function sendChat() {
@@ -440,7 +440,7 @@ function startSoloSocket() {
 function wireSocket(s) {
   s.on('welcome', (d) => { META = d.meta; indexCosmetics(d.meta); });
   s.on('chat', (m) => addChat(m.user, m.text));
-  s.on('lobbyUpdate', (d) => { $('queuePlayers').textContent = `Players ready: ${d.players.map(p => p.username).join(', ') || '…'} — match starts soon, bots will fill the lobby`; });
+  s.on('lobbyUpdate', (d) => { $('queuePlayers').textContent = `${d.modeName ? d.modeName + ' · ' : ''}Players ready: ${d.players.map(p => p.username).join(', ') || '…'} — match starts soon, bots will fill the lobby`; });
   s.on('matchStart', (data) => startMatch(data));
   s.on('snapshot', (snap) => { if (G.active) onSnapshot(snap); });
   s.on('selfUpdate', (s) => { G.self = s; renderInventory(); });
@@ -492,6 +492,11 @@ function wireSocket(s) {
     }
   });
   s.on('killfeed', (k) => addKillfeed(k));
+  s.on('youDowned', (k) => showNotice('💥 You downed ' + k.victim + '!'));
+  s.on('youAreDowned', (d) => { G.down = true; showNotice('🆘 You are DOWN — a teammate can revive you! (' + (d.by || 'enemy fire') + ')', '#7d1d1d'); if (navigator.vibrate) navigator.vibrate(200); });
+  s.on('youWereRevived', (d) => { G.down = false; showNotice('💚 ' + (d.by || 'Teammate') + ' revived you — back in the fight!'); });
+  s.on('youRevived', (d) => showNotice('💚 You revived ' + d.mate + '!'));
+  s.on('respawned', () => { G.mode = 'skydiving'; showNotice('🪂 Redeploying — back into the fight!'); });
   s.on('youGotKill', (k) => {
     showKillBanner(k.victim); playTone(990, 0.12, 0.09, 'triangle');
     $('killInfo').textContent = '💀 ' + k.kills;
@@ -512,9 +517,13 @@ function wireSocket(s) {
   s.on('usingItem', (u) => startUseBar(u.ms));
   s.on('youJumped', () => { G.mode = 'skydiving'; $('busPrompt').classList.add('hidden'); document.body.classList.remove('busmode'); tryLock(); });
   s.on('forceJump', () => { G.mode = 'skydiving'; $('busPrompt').classList.add('hidden'); document.body.classList.remove('busmode'); });
-  s.on('eliminated', (d) => endMatch(false, d));
+  s.on('eliminated', (d) => {
+    G.myPlacement = d.teamPlacement || d.placement;
+    if (d.teamAlive) { G.spectating = true; G.elimData = d; showNotice('👁️ You are out — your team fights on. Spectating…'); $('spectateBanner').classList.remove('hidden'); }
+    else endMatch(false, d);
+  });
   s.on('victory', (d) => { G.won = true; });
-  s.on('matchEnd', (d) => { if (G.active) endMatch(d.winnerId === G.myId || G.won, { placement: d.winnerId === G.myId ? 1 : (G.myPlacement || 2), winner: d.winner }); });
+  s.on('matchEnd', (d) => { if (G.active) { const teamWon = d.winTeam !== undefined && d.winTeam === G.myTeam; endMatch(teamWon || d.winnerId === G.myId || G.won, { placement: teamWon || d.winnerId === G.myId ? 1 : (G.myPlacement || 2), winner: d.winner, scores: d.scores }); } });
   s.on('roomClosed', () => { if (G.active && !G.ended) location.reload(); });
   s.on('stormWarning', () => showNotice('🌩️ Storm shrinking!', '#5e35b1'));
   s.on('disconnect', () => { if (G.active) showNotice('Disconnected from server', '#7d1d1d'); });
@@ -536,6 +545,7 @@ const G = {
   // REBORN: third-person + menu scene + slide
   thirdPerson: true, selfMesh: null, selfPhase: 0, lastSelfPos: null, camSmooth: null,
   slideUntil: 0, slideReady: 0, slideDir: null, muzzleLight: null, menuScene: null, menuCamera: null, menuChar: null, menuRAF: 0,
+  matchMode: 'solo', myTeam: 0, down: false, spectating: false, scores: null, endsIn: 0, teammates: [], _reviveId: null,
   // MOVEMENT 2.0: velocity physics, jump forgiveness, swim, camera lean
   hVel: new THREE.Vector2(0, 0), coyoteUntil: 0, jumpBufferUntil: 0, eyeH: 1.62, camRoll: 0, swimming: false, crouchHeld: false,
 };
@@ -912,6 +922,7 @@ function startMatch(data) {
     initRenderer();
     if (!G.renderer) { showNotice('WebGL is not available on this device/browser', '#7d1d1d'); show('lobbyScreen'); return; }
     G.data = data; G.myId = data.you; G.active = true; G.ended = false; G.won = false;
+    G.matchMode = data.mode || 'solo'; G.myTeam = data.team || 0; G.down = false; G.spectating = false; G.scores = null;
     G.mode = 'bus'; G.slot = 0; G.buildMode = false;
     G.pos.set(data.bus.x, data.bus.y, data.bus.z);
     G.remotes.clear(); G.loot.clear(); G.structures.clear(); G.self = null;
@@ -1088,7 +1099,7 @@ function makeGunModel(weaponId) {
     add(new THREE.BoxGeometry(0.85, 0.11, 0.11), accent, 0, 0.22, -0.05);
     return grp;
   }
-  const L = { pistol: 0.42, smg: 0.58, ar: 0.82, shotgun: 0.88, sniper: 1.12, lmg: 1.0, burst: 0.8, revolver: 0.5, pump: 0.9, dmr: 1.05 }[weaponId] || 0.7;
+  const L = { pistol: 0.42, smg: 0.58, ar: 0.82, shotgun: 0.88, sniper: 1.12, lmg: 1.0, burst: 0.8, revolver: 0.5, pump: 0.9, dmr: 1.05, har: 0.9, tsmg: 0.6, hshot: 0.92, ssniper: 1.08 }[weaponId] || 0.7;
   add(new THREE.BoxGeometry(0.13, 0.2, L), dark, 0, 0, 0);
   add(new THREE.CylinderGeometry(0.032, 0.032, 0.34), accent, 0, 0.045, -L / 2 - 0.14, Math.PI / 2);
   add(new THREE.BoxGeometry(0.09, 0.3, 0.12), dark, 0, -0.22, 0.04);
@@ -1396,7 +1407,9 @@ function flashHitmarker(h) {
 }
 function addKillfeed(k) {
   const div = document.createElement('div');
-  div.textContent = k.killer ? `⚔️ ${k.killer} eliminated ${k.victim} (${k.weapon})` : `🌩️ ${k.victim} was lost to the storm`;
+  if (k.revived) div.textContent = `💚 ${k.by} revived ${k.revived}`;
+  else if (k.downed) div.textContent = `💥 ${k.killer || '🌩️'} downed ${k.victim} (${k.weapon || ''})`;
+  else div.textContent = k.killer ? `⚔️ ${k.killer} eliminated ${k.victim} (${k.weapon})` : `🌩️ ${k.victim} was lost to the storm`;
   $('killfeed').prepend(div);
   while ($('killfeed').children.length > 6) $('killfeed').lastChild.remove();
   setTimeout(() => div.remove(), 5200);
@@ -1427,6 +1440,12 @@ $('btnBackLobby').onclick = () => location.reload();
 function onSnapshot(snap) {
   G.aliveCount = snap.aliveCount;
   G.busPos = snap.bus;
+  G.scores = snap.scores || null; G.endsIn = snap.endsIn || 0;
+  if ($('teamHud')) {
+    const mates = snap.players.filter(p => p.id !== G.myId && p.team === G.myTeam && (snap.mode === 'duos' || snap.mode === 'squads'));
+    $('teamHud').innerHTML = mates.map(p => `<div class="mate ${p.downed ? 'down' : ''}"><span>${p.downed ? '🆘' : '🟢'} ${p.u}</span><b>${Math.max(0, p.hp)}</b></div>`).join('');
+    if (snap.mode === 'rumble') $('teamHud').innerHTML = `<div class="mate"><span>🏆 Team ${(G.myTeam || 0) + 1}: ${(G.scores && G.scores[G.myTeam]) || 0} / 25</span><b>${G.endsIn}s</b></div>` + $('teamHud').innerHTML;
+  }
   G.storm = snap.storm;
   $('aliveInfo').textContent = '👥 ' + snap.aliveCount;
   $('stormInfo').textContent = snap.storm.state === 'shrinking' ? `🌩️ Storm shrinking! (${snap.storm.dps}/s)` : G.mode === 'bus' ? '🚌 Riding the Battle Bus…' : `⛈️ Storm shrinks in ${snap.storm.timer}s`;
@@ -1446,6 +1465,7 @@ function onSnapshot(snap) {
       // sync HUD vitals
       $('healthBar').style.width = Math.max(0, p.hp) + '%'; $('healthText').textContent = Math.max(0, p.hp);
       $('shieldBar').style.width = Math.max(0, p.sh) + '%'; $('shieldText').textContent = Math.max(0, p.sh);
+      G.down = !!p.downed;
       if (G.mode === 'bus' && !p.bus) G.mode = 'skydiving';
       if (p.bus) { G.pos.set(p.x, p.y, p.z); }
       if (sun) {
@@ -1468,7 +1488,9 @@ function onSnapshot(snap) {
     }
     // bots send movement-yaw; humans send camera-yaw (model front is +Z, camera looks -Z, hence +PI)
     r.target.set(p.x, p.y, p.z); r.yawTarget = p.bot ? p.yaw : p.yaw + Math.PI; r.pitch = p.pitch;
+    r.downed = !!p.downed; r.isMate = p.team === G.myTeam;
     r.mesh.visible = !p.bus;
+    r.mesh.rotation.x = p.downed ? -Math.PI / 2 * 0.8 : 0; // downed fighters lie prone
     r.mesh.userData.glider.visible = !!p.glide;
     r.mesh.userData.gun.rotation.x = -(p.pitch || 0);
     const wid = p.weapon;
@@ -1666,6 +1688,11 @@ addEventListener('keydown', (e) => {
   if (!G.active) return;
   if (e.code === 'Space') { e.preventDefault(); G.jumpBufferUntil = performance.now() + 150; }
   if (G.buildMode && e.code === 'KeyF') { cycleBuildType(); return; }
+  if (e.code === 'KeyF' && G.active && !G.down) {
+    let bestDown = null, bd2 = 16;
+    for (const [rid, r] of G.remotes) { if (!r.mesh.visible || !r.downed || !r.isMate) continue; const dd = r.mesh.position.distanceTo(G.pos); if (dd < bd2) { bd2 = dd; bestDown = rid; } }
+    if (bestDown && socket) { G._reviveId = bestDown; socket.emit('revive', { active: true, targetId: bestDown }); showHint('Hold F to revive your teammate…'); }
+  }
   if (G.mode === 'bus' && (e.code === 'KeyF' || e.code === 'Space')) { doJumpAction(); return; }
   if (G.mode === 'skydiving' && e.code === 'Space' && !G.gliding) { G.gliding = true; return; }
   if (e.code.startsWith('Digit')) { const n = parseInt(e.code.slice(5)) - 1; if (n >= 0 && n < 5) selectSlot(n); }
@@ -1677,6 +1704,7 @@ addEventListener('keydown', (e) => {
 });
 addEventListener('keyup', (e) => {
   G.keys[e.code] = false;
+  if (e.code === 'KeyF' && G._reviveId && socket) { socket.emit('revive', { active: false }); G._reviveId = null; }
   // variable jump height: releasing Space early cuts the jump short
   if (e.code === 'Space' && G.active && G.mode === 'ground' && !G.onGround && G.velY > 3.4) G.velY = 3.4;
 });
@@ -2065,6 +2093,7 @@ function loop(now) {
     G.isCrouching = crouch;
     // desired velocity
     let wishSpeed = crouch ? 3.4 : sprint ? 10.8 : 6.9;
+    if (G.down) wishSpeed = 1.6; // downed crawl
     if (G.ads) wishSpeed *= 0.55;
     if (G.swimming) wishSpeed *= 0.55;
     const targetVel = wishDir.clone().multiplyScalar(wishSpeed * Math.min(1, wishLen));
@@ -2199,7 +2228,7 @@ function loop(now) {
 
   // ----- combat / building -----
   const slotItem = currentSlot();
-  if (G.mouseDown || G.clicked) {
+  if ((G.mouseDown || G.clicked) && !G.down) {
     if (G.buildMode && G.clicked && G.ghost.visible) {
       socket.emit('build', { type: G.buildType, x: G.ghost.position.x, y: G.buildType === 'wall' ? G.ghost.position.y - 2.5 : G.ghost.position.y, z: G.ghost.position.z, rotY: Math.round(G.yaw / (Math.PI / 2)) * (Math.PI / 2), material: G.buildMat });
       playNoise(0.05, 900, 0.07);

@@ -132,14 +132,15 @@ const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
 
 const rooms = new Set();
-let openRoom = null;
+const openRooms = new Map(); // modeId -> waiting room (per-mode matchmaking queues)
 
-function getOpenRoom() {
-  if (openRoom && openRoom.phase === 'waiting' && openRoom.humans().length < 20) return openRoom;
-  const room = new Room(io);
-  room.onDestroy = (r) => { rooms.delete(r); if (openRoom === r) openRoom = null; };
+function getOpenRoom(modeId = 'solo') {
+  const cur = openRooms.get(modeId);
+  if (cur && cur.phase === 'waiting' && cur.humans().length < 20) return cur;
+  const room = new Room(io, modeId);
+  room.onDestroy = (r) => { rooms.delete(r); if (openRooms.get(r.mode.id) === r) openRooms.delete(r.mode.id); };
   rooms.add(room);
-  openRoom = room;
+  openRooms.set(modeId, room);
   return room;
 }
 
@@ -165,11 +166,16 @@ io.on('connection', (socket) => {
 
   let currentRoom = null;
 
-  socket.on('queue', () => {
+  socket.on('queue', (data) => {
     if (currentRoom) return;
-    currentRoom = getOpenRoom();
+    const modeId = data && ['solo', 'duos', 'squads', 'rumble', 'practice'].includes(data.mode) ? data.mode : 'solo';
+    currentRoom = getOpenRoom(modeId);
     currentRoom.addHuman(socket, db.getUserById(user.id));
-    socket.emit('queued', { roomId: currentRoom.id });
+    socket.emit('queued', { roomId: currentRoom.id, mode: modeId });
+  });
+  socket.on('revive', (d) => {
+    // hold-to-revive channel: the tick advances it while a teammate stands close
+    if (currentRoom) { const p2 = currentRoom.players.get(socket.id); if (p2) p2.revivingId = d && d.active ? String(d.targetId || '') : null; }
   });
 
   socket.on('leaveQueue', () => {

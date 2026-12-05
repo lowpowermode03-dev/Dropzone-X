@@ -444,3 +444,12 @@ html{-webkit-text-size-adjust:100%}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01s!important;transition-duration:.01s!important}}
 
 #dmgDir{position:absolute;left:50%;top:44%;width:150px;height:150px;margin:0;border-radius:50%;border:5px solid transparent;border-top-color:rgba(255,64,64,.95);opacity:0;transition:opacity .45s ease;z-index:6;pointer-events:none;filter:drop-shadow(0 0 6px rgba(255,0,0,.7))}
+
+/* --- 2.0: mode picker, team HUD, spectate banner --- */
+.mode-pick { display:flex; flex-direction:column; gap:6px; font-size:12px; letter-spacing:.12em; color:#bcd; text-transform:uppercase; margin:10px 0 4px; }
+.mode-pick select { background:#101c2c; color:#eaf4ff; border:1px solid #2a4a6b; border-radius:8px; padding:9px 10px; font-size:14px; }
+#teamHud { position:absolute; left:14px; top:118px; display:flex; flex-direction:column; gap:5px; pointer-events:none; z-index:6; }
+#teamHud .mate { display:flex; justify-content:space-between; gap:12px; background:rgba(8,18,30,.62); border:1px solid rgba(120,190,255,.35); border-radius:7px; padding:4px 9px; color:#dff1ff; font:600 12px/1.3 system-ui,sans-serif; min-width:150px; }
+#teamHud .mate.down { border-color:rgba(255,90,90,.7); color:#ffd9d9; animation:matePulse 1s infinite alternate; }
+@keyframes matePulse { from { opacity:.65 } to { opacity:1 } }
+#spectateBanner { position:absolute; top:64px; left:50%; transform:translateX(-50%); background:rgba(10,20,36,.8); border:1px solid #4d8fd1; color:#cfe8ff; padding:8px 18px; border-radius:9px; font:700 14px system-ui,sans-serif; letter-spacing:.06em; z-index:7; }

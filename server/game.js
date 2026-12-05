@@ -4,7 +4,7 @@ const { WEAPONS, ITEMS, RARITIES, RARITY_MULT, rollLoot } = require('./weapons')
 const db = require('./db');
 
 const BOT_NAMES = ['Vortex','Nova','Blaze','Echo','Rogue','Pixel','Zephyr','Onyx','Flux','Havoc','Lyra','Orion','Sable','Drift','Koda','Raven','Solstice','Mira','Jett','Wraith','Cinder','Atlas','Vega','Rune'];
-const AMMO_FOR = { pistol: 'light', smg: 'light', ar: 'medium', lmg: 'medium', sniper: 'heavy', shotgun: 'shells', burst: 'medium', revolver: 'heavy', pump: 'shells', dmr: 'heavy' };
+const AMMO_FOR = { pistol: 'light', smg: 'light', ar: 'medium', lmg: 'medium', sniper: 'heavy', shotgun: 'shells', burst: 'medium', revolver: 'heavy', pump: 'shells', dmr: 'heavy', har: 'medium', tsmg: 'light', hshot: 'shells', ssniper: 'heavy' };
 const MAT_HP = { wood: 150, stone: 250, metal: 350 };
 const STORM_PHASES = [
   { radius: 2100, wait: 50, shrink: 50, dps: 1 },
@@ -91,12 +91,28 @@ function makePlayer({ id, userId, username, isBot, skin, character, armor, enemy
     lastMoveAt: Date.now(), lastStormTick: 0, lastAiAt: 0, aiTarget: null, aiLoot: null, aiStrafe: 1, jumpAt: 0,
     skill: 'mid', spd: 1, foeId: null, foeSince: 0, hopUntil: 0, lastHealAt: 0,
     connected: true,
+    // --- game-mode state (teams / downed / respawn) ---
+    team: 0, downed: false, reviveProgress: 0, revivingId: null, respawnAt: 0, teamPlacement: 0,
   };
 }
 
+// Game modes: one ruleset object drives team size, downed/revive, respawns,
+// storm behaviour and rewards in BOTH engines (mirrored in public/js/solo.js).
+const MODE_DEFS = {
+  solo:     { id: 'solo', name: 'Solo', teamSize: 1, fighters: 24, downed: false, respawn: false, stormDpsScale: 1, rewards: true, scoreTarget: 0, timeLimit: 0 },
+  duos:     { id: 'duos', name: 'Duos', teamSize: 2, fighters: 24, downed: true, respawn: false, stormDpsScale: 1, rewards: true, scoreTarget: 0, timeLimit: 0 },
+  squads:   { id: 'squads', name: 'Squads', teamSize: 4, fighters: 24, downed: true, respawn: false, stormDpsScale: 1, rewards: true, scoreTarget: 0, timeLimit: 0 },
+  rumble:   { id: 'rumble', name: 'Team Rumble', teamSize: 12, fighters: 24, downed: false, respawn: true, stormDpsScale: 0.6, rewards: true, scoreTarget: 25, timeLimit: 360 },
+  practice: { id: 'practice', name: 'Practice', teamSize: 1, fighters: 12, downed: false, respawn: true, stormDpsScale: 0, rewards: false, scoreTarget: 0, timeLimit: 0 },
+};
+function modeDef(id) { return MODE_DEFS[id] || MODE_DEFS.solo; }
+
 class Room {
-  constructor(io) {
+  constructor(io, modeId = 'solo') {
     this.io = io;
+    this.mode = modeDef(modeId);
+    this.teamScores = {};
+    this.matchEndsAt = 0;
     this.id = 'room_' + ROOM_SEQ++;
     this.phase = 'waiting'; // waiting | bus | playing | ended
     this.players = new Map(); // id -> player
@@ -121,6 +137,8 @@ class Room {
 
   humans() { return [...this.players.values()].filter(p => !p.isBot); }
   alive() { return [...this.players.values()].filter(p => p.alive); }
+  teammates(p) { return [...this.players.values()].filter(o => o.team === p.team && o.id !== p.id); }
+  teamsAlive() { return new Set(this.alive().map(p => p.team)).size; }
 
   emit(event, data) { this.io.to(this.id).emit(event, data); }
   toPlayer(playerId, event, data) {
@@ -143,7 +161,7 @@ class Room {
   }
 
   broadcastLobby() {
-    this.emit('lobbyUpdate', { players: this.humans().map(p => ({ username: p.username, skin: p.skin })), count: this.players.size });
+    this.emit('lobbyUpdate', { players: this.humans().map(p => ({ username: p.username, skin: p.skin })), count: this.players.size, mode: this.mode.id, modeName: this.mode.name });
   }
 
   removeHuman(socketId) {
@@ -167,8 +185,8 @@ class Room {
     if (this.phase !== 'waiting') return;
     this.phase = 'bus';
     this.startedAt = Date.now();
-    // fill with bots to 24 fighters
-    const want = 24;
+    // fill with bots to the mode's fighter count
+    const want = this.mode.fighters;
     const botCount = Math.max(0, want - this.players.size);
     for (let i = 0; i < botCount; i++) {
       const name = BOT_NAMES[i % BOT_NAMES.length] + (i >= BOT_NAMES.length ? '_' + i : '');
@@ -190,6 +208,16 @@ class Room {
     // everyone in bus
     for (const p of this.players.values()) { p.x = this.bus.x; p.y = this.bus.y; p.z = this.bus.z; }
 
+    // assign teams in join order (humans first, bot fill after)
+    let ti = 0, inTeam = 0;
+    for (const p of this.players.values()) {
+      p.team = ti;
+      if (++inTeam >= this.mode.teamSize) { inTeam = 0; ti++; }
+    }
+    this.teamScores = {};
+    if (this.mode.timeLimit) this.matchEndsAt = Date.now() + this.mode.timeLimit * 1000;
+    if (this.mode.id === 'practice') { this.storm.state = 'idle'; this.storm.dps = 0; } // no killer storm in practice
+
     const payload = {
       roomId: this.id,
       bus: this.bus,
@@ -197,9 +225,11 @@ class Room {
       loot: [...this.loot.values()],
       totalFighters: this.totalFighters,
       you: null,
+      mode: this.mode.id, modeName: this.mode.name, teamSize: this.mode.teamSize,
     };
     for (const p of this.humans()) {
       payload.you = p.id;
+      payload.team = p.team;
       this.toPlayer(p.id, 'matchStart', payload);
     }
     this.tickTimer = setInterval(() => this.tick(), 50);
@@ -232,6 +262,7 @@ class Room {
 
   applyDamage(target, attacker, amount, weaponName, headshot, fromLabel) {
     if (!target.alive || this.phase === 'ended') return;
+    if (attacker && attacker !== target && this.mode.teamSize > 1 && attacker.team === target.team) return; // no friendly fire
     let dmg = amount;
     if (target.shield > 0) {
       const absorbed = Math.min(target.shield, dmg);
@@ -240,58 +271,108 @@ class Room {
     target.health -= dmg;
     if (attacker && attacker !== target) {
       attacker.damageDealt += amount;
+      target.lastAttackerId = attacker.id;
       this.toPlayer(attacker.id, 'hitmarker', { damage: Math.round(amount), headshot: !!headshot, shieldHit: target.shield > 0 });
     }
-    this.toPlayer(target.id, 'youTookDamage', { health: target.health, shield: target.shield, from: attacker ? attacker.username : (fromLabel || 'Storm'), ax: attacker ? attacker.x : null, az: attacker ? attacker.z : null });
+    this.toPlayer(target.id, 'youTookDamage', { health: Math.max(0, target.health), shield: target.shield, from: attacker ? attacker.username : (fromLabel || 'Storm'), ax: attacker ? attacker.x : null, az: attacker ? attacker.z : null });
     if (target.health <= 0) {
       target.health = 0;
-      this.eliminate(target, attacker, weaponName);
+      this.lethalHit(target, attacker, weaponName);
     }
+  }
+
+  // A hit that takes health to zero: knock down (team modes with a standing
+  // teammate), finish an already-downed player, or eliminate outright.
+  lethalHit(target, attacker, weaponName) {
+    if (target.downed) { this.eliminate(target, attacker, weaponName); return; }
+    if (this.mode.downed && this.teammates(target).some(o => o.alive && !o.downed)) {
+      target.downed = true;
+      target.health = 40; // bleed-out pool; drained in tick, revivable
+      target.shield = 0;
+      target.reviveProgress = 0;
+      this.emit('killfeed', { killer: attacker ? attacker.username : null, victim: target.username, weapon: weaponName || 'Storm', downed: true });
+      if (attacker && attacker !== target) this.toPlayer(attacker.id, 'youDowned', { victim: target.username });
+      this.toPlayer(target.id, 'youAreDowned', { by: attacker ? attacker.username : (weaponName || 'the storm') });
+      return;
+    }
+    this.eliminate(target, attacker, weaponName);
   }
 
   eliminate(target, killer, weaponName) {
     if (!target.alive) return;
     target.alive = false;
-    target.placement = this.alive().length; // alive() still includes target? no: set false first
-    // recompute: placement = number alive after death + 1
+    target.downed = false;
+    target.reviveProgress = 0;
     target.placement = this.alive().length + 1;
+    // team placement locks in when the whole team is out
+    if (this.mode.teamSize > 1 && !this.teammates(target).some(o => o.alive)) {
+      const tp = this.teamsAlive() + 1;
+      for (const o of this.players.values()) if (o.team === target.team) o.teamPlacement = tp;
+      target.teamPlacement = tp;
+    }
     if (killer && killer !== target) {
       killer.kills += 1;
       this.toPlayer(killer.id, 'youGotKill', { kills: killer.kills, victim: target.username });
+      if (this.mode.scoreTarget) this.teamScores[killer.team] = (this.teamScores[killer.team] || 0) + 1;
       // +30 V-Bucks per elimination, credited instantly (accounts only)
-      if (!killer.isBot && killer.userId) {
+      if (this.mode.rewards && !killer.isBot && killer.userId) {
         const award = db.awardKill(killer.userId);
         if (award.awarded > 0) this.toPlayer(killer.id, 'vbucks', { amount: award.awarded, total: award.total, kills: killer.kills });
       }
     }
-    this.dropPlayerLoot(target);
+    if (!this.mode.respawn) this.dropPlayerLoot(target); // respawn modes keep loadouts
     this.emit('killfeed', { killer: killer ? killer.username : null, victim: target.username, weapon: weaponName || 'Storm', killerKills: killer ? killer.kills : 0 });
     this.emit('playerDied', { id: target.id, placement: target.placement });
     if (!target.isBot) {
-      this.toPlayer(target.id, 'eliminated', { placement: target.placement, kills: target.kills, damage: Math.round(target.damageDealt), totalFighters: this.totalFighters });
+      this.toPlayer(target.id, 'eliminated', {
+        placement: this.mode.teamSize > 1 && target.teamPlacement ? target.teamPlacement : target.placement,
+        teamPlacement: target.teamPlacement || 0,
+        teamAlive: this.teammates(target).some(o => o.alive),
+        kills: target.kills, damage: Math.round(target.damageDealt), totalFighters: this.totalFighters,
+      });
     }
-    if (target.isBot) this.players.delete(target.id);
+    if (this.mode.respawn) {
+      target.respawnAt = Date.now() + 4000; // back into the fight shortly
+    } else if (target.isBot) this.players.delete(target.id);
+    if (this.mode.scoreTarget && killer && (this.teamScores[killer.team] || 0) >= this.mode.scoreTarget) { this.endTeamMatch(killer.team); return; }
     this.checkWin();
   }
 
   checkWin() {
-    const alive = this.alive();
-    if (this.phase !== 'ended' && alive.length <= 1 && this.totalFighters > 1) {
+    if (this.phase === 'ended' || this.mode.respawn) return; // respawn modes end on score/time, practice never ends
+    const aliveTeams = new Set(this.alive().map(p => p.team));
+    if (aliveTeams.size <= 1 && this.totalFighters > 1) {
       this.phase = 'ended';
-      const winner = alive[0];
+      const winTeam = [...aliveTeams][0];
+      const winners = this.alive().filter(p => p.team === winTeam);
+      const winner = winners[0];
       if (winner) {
-        winner.placement = 1;
-        this.emit('matchEnd', { winner: winner.username, winnerId: winner.id, isBot: winner.isBot });
-        this.toPlayer(winner.id, 'victory', { kills: winner.kills, damage: Math.round(winner.damageDealt) });
+        for (const w of winners) { w.placement = 1; w.teamPlacement = 1; }
+        this.emit('matchEnd', { winner: this.mode.teamSize > 1 ? 'Team ' + (winTeam + 1) : winner.username, winnerId: winner.id, winTeam, isBot: winner.isBot });
+        for (const w of winners) if (!w.isBot) this.toPlayer(w.id, 'victory', { kills: w.kills, damage: Math.round(w.damageDealt), teamWin: this.mode.teamSize > 1 });
       }
-      // persist stats for humans
-      for (const p of this.players.values()) {
+      if (this.mode.rewards) for (const p of this.players.values()) {
         if (!p.isBot && p.userId) {
-          db.addMatchResult(p.userId, { placement: p.placement || this.totalFighters, kills: p.kills, damage: Math.round(p.damageDealt), won: winner && p.id === winner.id, totalPlayers: this.totalFighters });
+          db.addMatchResult(p.userId, { placement: p.teamPlacement || p.placement || this.totalFighters, kills: p.kills, damage: Math.round(p.damageDealt), won: p.team === winTeam, totalPlayers: this.totalFighters });
         }
       }
       setTimeout(() => this.destroy(), 20000);
     }
+  }
+
+  // Team Rumble (and any score/time mode) end: the leading team takes it.
+  endTeamMatch(winTeam) {
+    if (this.phase === 'ended') return;
+    this.phase = 'ended';
+    const winners = [...this.players.values()].filter(p => p.team === winTeam);
+    for (const w of winners) { w.teamPlacement = 1; }
+    for (const p of this.players.values()) if (p.team !== winTeam) p.teamPlacement = 2;
+    this.emit('matchEnd', { winner: 'Team ' + (winTeam + 1), winTeam, isBot: false, scores: this.teamScores });
+    for (const w of winners) if (!w.isBot) this.toPlayer(w.id, 'victory', { kills: w.kills, damage: Math.round(w.damageDealt), teamWin: true, scores: this.teamScores });
+    if (this.mode.rewards) for (const p of this.players.values()) {
+      if (!p.isBot && p.userId) db.addMatchResult(p.userId, { placement: p.team === winTeam ? 1 : 2, kills: p.kills, damage: Math.round(p.damageDealt), won: p.team === winTeam, totalPlayers: this.totalFighters });
+    }
+    setTimeout(() => this.destroy(), 20000);
   }
 
   // ray vs sphere (player capsule approximated)
@@ -455,7 +536,7 @@ class Room {
   }
 
   handleShoot(p, { dir, origin }) {
-    if (!p.alive || p.inBus) return;
+    if (!p.alive || p.downed || p.inBus) return; // downed fighters cannot shoot
     const w = this.weaponOf(p);
     if (!w) return;
     const now = Date.now();
@@ -690,8 +771,20 @@ class Room {
     let enemy = null, enemyD = 1e9;
     for (const o of this.players.values()) {
       if (!o.alive || o.id === bot.id || o.inBus || o.skydiving) continue;
+      if (this.mode.teamSize > 1 && o.team === bot.team) continue; // never target teammates
+      if (o.downed && enemy && !enemy.downed) continue; // prefer standing foes
       const d = dist2D(bot.x, bot.z, o.x, o.z);
-      if (d < enemyD) { enemyD = d; enemy = o; }
+      if (d < enemyD || (o.downed === (enemy && enemy.downed) && d < enemyD)) { enemyD = d; enemy = o; }
+      else if (!enemy || (enemy.downed && !o.downed)) { enemyD = d; enemy = o; }
+    }
+    if (bot.downed) return; // downed bots crawl in place until revived or bled out
+    // rescue: a downed teammate nearby pulls the bot in (tick channels the revive)
+    const downMate = this.teammates(bot).find(o => o.alive && o.downed);
+    if (downMate && (!enemy || enemyD > 34)) {
+      moveToward(bot, downMate.x, downMate.z, 9);
+      this.collideNodes(bot, 0.7);
+      bot.y = terrainHeight(bot.x, bot.z);
+      return;
     }
     const hasGun = bot.inventory.some(s => s && s.kind === 'weapon' && s.weaponId !== 'pickaxe');
     if (!hasGun) {
@@ -752,7 +845,7 @@ class Room {
       if (this.bus.x > 3900) {
         for (const p of this.players.values()) if (p.inBus) { p.inBus = false; p.skydiving = true; p.y = this.bus.y - 5; if (!p.isBot) this.toPlayer(p.id, 'forceJump', {}); }
         this.phase = 'playing';
-        this.storm.state = 'waiting'; this.storm.timer = STORM_PHASES[0].wait; this.storm.phaseIdx = 0;
+        if (this.mode.id !== 'practice') { this.storm.state = 'waiting'; this.storm.timer = STORM_PHASES[0].wait; this.storm.phaseIdx = 0; }
         this.storm.tradius = STORM_PHASES[0].radius;
       }
     }
@@ -770,22 +863,53 @@ class Room {
           p.lastStormTick = now;
           const d = dist2D(p.x, p.z, this.storm.cx, this.storm.cz);
           if (d > this.storm.radius && this.storm.dps > 0) {
-            // direct health damage bypassing shield for storm? Fortnite storm hits health
-            p.health -= this.storm.dps;
-            if (!p.isBot) this.toPlayer(p.id, 'youTookDamage', { health: p.health, shield: p.shield, from: 'Storm' });
-            if (p.health <= 0) { p.health = 0; this.eliminate(p, null, 'Storm'); }
+            // storm hits health directly; lethal storm knocks down in team modes
+            p.health -= this.storm.dps * this.mode.stormDpsScale;
+            if (!p.isBot) this.toPlayer(p.id, 'youTookDamage', { health: Math.max(0, p.health), shield: p.shield, from: 'Storm' });
+            if (p.health <= 0) { p.health = 0; this.lethalHit(p, null, 'Storm'); }
           }
         }
+      }
+      // ---- game-mode ticking: bleed-out, revive channels, respawns, rumble clock ----
+      for (const p of this.players.values()) {
+        if (p.downed && p.alive) {
+          p.health -= 0.1; // 2 HP/s bleed-out from the 40 HP pool (~20 s)
+          let reviver = null;
+          for (const o of this.players.values()) {
+            if (o.team !== p.team || o.id === p.id || !o.alive || o.downed || o.inBus || o.skydiving) continue;
+            if (dist2D(p.x, p.z, o.x, o.z) < 3.5 && (o.isBot || o.revivingId === p.id)) { reviver = o; break; }
+          }
+          if (reviver) {
+            p.reviveProgress += 0.05; // 5 s channel at a 20 Hz tick
+            if (p.reviveProgress >= 5) {
+              p.downed = false; p.health = 30; p.reviveProgress = 0;
+              this.emit('killfeed', { revived: p.username, by: reviver.username });
+              this.toPlayer(p.id, 'youWereRevived', { by: reviver.username });
+              if (!reviver.isBot) this.toPlayer(reviver.id, 'youRevived', { mate: p.username });
+            }
+          } else p.reviveProgress = Math.max(0, p.reviveProgress - 0.15);
+          if (p.health <= 0) { p.health = 0; this.eliminate(p, this.players.get(p.lastAttackerId) || null, 'bled out'); }
+        }
+        if (this.mode.respawn && !p.alive && p.respawnAt && now >= p.respawnAt && this.phase !== 'ended') {
+          p.respawnAt = 0; p.alive = true; p.health = 100; p.shield = Math.max(p.shield, 25);
+          p.x = this.storm.cx + (Math.random() - 0.5) * 320; p.z = this.storm.cz + (Math.random() - 0.5) * 320;
+          p.y = 230; p.skydiving = true; p.gliding = true; p.inBus = false;
+          if (!p.isBot) this.toPlayer(p.id, 'respawned', {});
+        }
+      }
+      if (this.mode.id === 'rumble' && this.phase === 'playing' && this.matchEndsAt && now >= this.matchEndsAt) {
+        const t0 = this.teamScores[0] || 0, t1 = this.teamScores[1] || 0;
+        this.endTeamMatch(t0 >= t1 ? 0 : 1);
       }
     }
     // snapshot
     const snap = {
       ts: Date.now(), phase: this.phase, bus: { x: this.bus.x, y: this.bus.y, z: this.bus.z },
       storm: { cx: this.storm.cx, cz: this.storm.cz, radius: this.storm.radius, state: this.storm.state, timer: Math.ceil(this.storm.timer), dps: this.storm.dps },
-      aliveCount: this.alive().length,
+      aliveCount: this.alive().length, mode: this.mode.id, scores: this.teamScores, endsIn: this.matchEndsAt ? Math.max(0, Math.ceil((this.matchEndsAt - Date.now()) / 1000)) : 0, teamsAlive: this.teamsAlive ? this.teamsAlive() : 0,
       players: [...this.players.values()].filter(p => p.alive || p.inBus).map(p => ({
         id: p.id, u: p.username, x: +p.x.toFixed(1), y: +p.y.toFixed(1), z: +p.z.toFixed(1), yaw: +p.yaw.toFixed(2), pitch: +(p.pitch || 0).toFixed(2),
-        hp: Math.ceil(p.health), sh: Math.ceil(p.shield), bot: p.isBot, color: p.color, char: p.character, armor: p.armor, enemy: p.enemy, sky: p.skydiving, glide: p.gliding, bus: p.inBus, slot: p.slot,
+        hp: Math.ceil(p.health), sh: Math.ceil(p.shield), bot: p.isBot, color: p.color, char: p.character, armor: p.armor, enemy: p.enemy, sky: p.skydiving, glide: p.gliding, bus: p.inBus, slot: p.slot, team: p.team, downed: !!p.downed, rev: +((p.reviveProgress || 0) / 5).toFixed(2),
         weapon: p.inventory[p.slot] && p.inventory[p.slot].kind === 'weapon' ? p.inventory[p.slot].weaponId : 'pickaxe',
       })),
       mobs: [...this.mobs.values()].map(m => ({ id: m.id, k: m.kind, x: +m.x.toFixed(1), y: +m.y.toFixed(1), z: +m.z.toFixed(1), yaw: +m.yaw.toFixed(2), hp: Math.ceil(m.hp) })),
@@ -796,6 +920,7 @@ class Room {
   updateStorm(dt) {
     const s = this.storm;
     if (s.state === 'idle') return;
+    if (this.mode && this.mode.stormDpsScale === 0) { s.dps = 0; return; } // practice: storm never hurts
     s.timer -= dt;
     if (s.state === 'waiting') {
       const conf = STORM_PHASES[s.phaseIdx];
@@ -910,4 +1035,4 @@ function rayAABB(o, d, minX, minY, minZ, maxX, maxY, maxZ) {
   return tmin > 0.01 ? tmin : null;
 }
 
-module.exports = { Room, skinColor };
+module.exports = { Room, skinColor, MODE_DEFS, modeDef };

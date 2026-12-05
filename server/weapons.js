@@ -15,9 +15,13 @@ const WEAPONS = {
   revolver: { id: 'revolver', name: 'Hand Cannon', type: 'hitscan', damage: 52, range: 150, fireRate: 520, mag: 6, reload: 1700, spread: 0.012, pellets: 1, auto: false },
   pump: { id: 'pump', name: 'Pump Shotgun', type: 'hitscan', damage: 12, range: 42, fireRate: 980, mag: 6, reload: 2600, spread: 0.1, pellets: 7, auto: false },
   dmr: { id: 'dmr', name: 'Marksman Rifle', type: 'hitscan', damage: 58, range: 330, fireRate: 470, mag: 10, reload: 2200, spread: 0.004, pellets: 1, auto: false },
+  har: { id: 'har', name: 'Heavy Assault Rifle', type: 'hitscan', damage: 36, range: 190, fireRate: 215, mag: 25, reload: 2100, spread: 0.017, pellets: 1, auto: true },
+  tsmg: { id: 'tsmg', name: 'Tactical SMG', type: 'hitscan', damage: 19, range: 105, fireRate: 78, mag: 36, reload: 1650, spread: 0.052, pellets: 1, auto: true },
+  hshot: { id: 'hshot', name: 'Heavy Shotgun', type: 'hitscan', damage: 14, range: 40, fireRate: 1150, mag: 4, reload: 2900, spread: 0.068, pellets: 6, auto: false },
+  ssniper: { id: 'ssniper', name: 'Semi-Auto Sniper', type: 'hitscan', damage: 66, range: 380, fireRate: 640, mag: 6, reload: 2400, spread: 0.003, pellets: 1, auto: false },
 };
 
-const GUN_IDS = ['pistol', 'smg', 'ar', 'shotgun', 'sniper', 'lmg', 'burst', 'revolver', 'pump', 'dmr'];
+const GUN_IDS = ['pistol', 'smg', 'ar', 'shotgun', 'sniper', 'lmg', 'burst', 'revolver', 'pump', 'dmr', 'har', 'tsmg', 'hshot', 'ssniper'];
 
 const ITEMS = {
   shield_small: { id: 'shield_small', name: 'Small Shield Potion', type: 'shield', amount: 25, useTime: 2000 },
