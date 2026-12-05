@@ -28,6 +28,14 @@ const STORM_PHASES = [
   { radius: 0, wait: 12, shrink: 12, dps: 20 },
 ];
 const BOT_NAMES = ['Vortex', 'Nova', 'Blaze', 'Echo', 'Rogue', 'Pixel', 'Zephyr', 'Onyx', 'Flux', 'Havoc', 'Lyra', 'Orion', 'Sable', 'Drift', 'Koda', 'Raven', 'Solstice', 'Mira', 'Jett', 'Wraith', 'Cinder', 'Atlas', 'Vega', 'Rune'];
+// mode rulesets mirror server/game.js MODE_DEFS
+const MODE_DEFS = {
+  solo:     { id: 'solo', name: 'Solo', teamSize: 1, fighters: 24, downed: false, respawn: false, stormDpsScale: 1, rewards: true, scoreTarget: 0, timeLimit: 0 },
+  duos:     { id: 'duos', name: 'Duos', teamSize: 2, fighters: 24, downed: true, respawn: false, stormDpsScale: 1, rewards: true, scoreTarget: 0, timeLimit: 0 },
+  squads:   { id: 'squads', name: 'Squads', teamSize: 4, fighters: 24, downed: true, respawn: false, stormDpsScale: 1, rewards: true, scoreTarget: 0, timeLimit: 0 },
+  rumble:   { id: 'rumble', name: 'Team Rumble', teamSize: 12, fighters: 24, downed: false, respawn: true, stormDpsScale: 0.6, rewards: true, scoreTarget: 25, timeLimit: 360 },
+  practice: { id: 'practice', name: 'Practice', teamSize: 1, fighters: 12, downed: false, respawn: true, stormDpsScale: 0, rewards: false, scoreTarget: 0, timeLimit: 0 },
+};
 const BOT_SKILLS = {
   noob: { aim: 0.42, reaction: 850, engage: 62, turn: 2.2, strafe: 0.004, jump: 0, healAt: 0, fleeAt: 0, extraDelay: 300, spd: 0.9 },
   mid: { aim: 0.85, reaction: 420, engage: 95, turn: 4.2, strafe: 0.02, jump: 0.004, healAt: 42, fleeAt: 14, extraDelay: 150, spd: 1.0 },
@@ -37,7 +45,7 @@ const MOB_KINDS = {
   boar: { name: 'Wild Boar', hp: 70, speed: 7.4, dmg: 9, aggro: 24, atkRange: 2.5, atkCd: 800, scale: 1 },
   stalker: { name: 'Night Stalker', hp: 120, speed: 9.6, dmg: 15, aggro: 34, atkRange: 2.7, atkCd: 950, scale: 1.3 },
 };
-const AMMO_FOR = { pistol: 'light', smg: 'light', ar: 'medium', lmg: 'medium', sniper: 'heavy', shotgun: 'shells', burst: 'medium', revolver: 'heavy', pump: 'shells', dmr: 'heavy' };
+const AMMO_FOR = { pistol: 'light', smg: 'light', ar: 'medium', lmg: 'medium', sniper: 'heavy', shotgun: 'shells', burst: 'medium', revolver: 'heavy', pump: 'shells', dmr: 'heavy', har: 'medium', tsmg: 'light', hshot: 'shells', ssniper: 'heavy' };
 const MAT_HP = { wood: 150, stone: 250, metal: 350 };
 const RARITY_MULT = [1, 1.08, 1.17, 1.27, 1.38];
 const NODE_CELL = 40;
@@ -89,6 +97,9 @@ export class SoloEngine {
     this.storm = { phaseIdx: -1, state: 'idle', timer: 20, cx: 0, cz: 0, radius: 3400, tcx: 0, tcz: 0, tradius: 3400, fromRadius: 3400, fromCx: 0, fromCz: 0, dps: 0, shrinkTotal: 1, shrinkElapsed: 0 };
     this.bus = { x: -3900, z: (Math.random() - 0.5) * 2800, y: 460, speed: 130, dir: 1 };
     this.totalFighters = 0;
+    this.mode = MODE_DEFS.solo;
+    this.teamScores = {};
+    this.matchEndsAt = 0;
     this.timer = null;
     this.queueTimer = null;
     this.humanDeadAt = 0;
@@ -109,6 +120,8 @@ export class SoloEngine {
   weapons() { return this.meta.weapons; }
   items() { return this.meta.items; }
   alive() { return [...this.players.values()].filter(p => p.alive); }
+  teammates(p) { return [...this.players.values()].filter(o => o.team === p.team && o.id !== p.id); }
+  teamsAlive() { return new Set(this.alive().map(p => p.team)).size; }
   human() { return this.players.get(this.myId); }
   nodesNear(x, z, rad) {
     const out = [];
@@ -156,6 +169,7 @@ export class SoloEngine {
       lastShootAt: 0, reloadingUntil: 0, usingUntil: 0, pendingUse: null,
       lastStormTick: 0, lastAiAt: 0, aiTarget: null, aiStrafe: 1, jumpAt: 0,
       skill: 'mid', spd: 1, foeId: null, foeSince: 0, hopUntil: 0, lastHealAt: 0,
+      team: 0, downed: false, reviveProgress: 0, revivingId: null, respawnAt: 0, teamPlacement: 0,
     };
   }
   weaponOf(p) {
@@ -174,7 +188,8 @@ export class SoloEngine {
   emitAll(ev, data) { this.fire(ev, data); } // single local player: "broadcast" == to human
 
   // ---------- queue / match lifecycle ----------
-  queue() {
+  queue(data) {
+    if (data && MODE_DEFS[data.mode]) this.mode = MODE_DEFS[data.mode];
     if (this.phase === 'waiting' || this.phase === 'bus' || this.phase === 'playing') return;
     this.phase = 'waiting';
     let ticks = 0;
@@ -183,11 +198,11 @@ export class SoloEngine {
       const bots = BOT_NAMES.slice(0, Math.min(BOT_NAMES.length, 4 + ticks * 5));
       return [this.me.username, ...peers, ...bots.filter(n => !peers.includes(n))].map(username => ({ username }));
     };
-    this.fire('lobbyUpdate', { players: names() });
+    this.fire('lobbyUpdate', { players: names(), mode: this.mode.id, modeName: this.mode.name });
     this.queueTimer = setInterval(() => {
       ticks++;
       if (ticks >= 3) { clearInterval(this.queueTimer); this.queueTimer = null; this.startMatch(); }
-      else this.fire('lobbyUpdate', { players: names() });
+      else this.fire('lobbyUpdate', { players: names(), mode: this.mode.id, modeName: this.mode.name });
     }, 1600);
   }
   leaveQueue() {
@@ -202,10 +217,10 @@ export class SoloEngine {
     this.phase = 'bus';
     const me = this.makePlayer({ id: this.myId, username: this.me.username, character: this.me.character, armor: this.me.armor });
     this.players.set(me.id, me);
-    // fill with bots to 24 fighters
+    // fill with bots to the mode's fighter count
     const foes = this.meta.enemyCharacters || [];
     const armors = this.meta.enemyArmors || [];
-    for (let i = 0; i < 23; i++) {
+    for (let i = 0; i < this.mode.fighters - 1; i++) {
       const foe = foes.length ? foes[i % foes.length] : null;
       const bot = this.makePlayer({
         id: 'bot_' + i, username: BOT_NAMES[i % BOT_NAMES.length] + (i >= BOT_NAMES.length ? '_' + i : ''), isBot: true,
@@ -234,11 +249,17 @@ export class SoloEngine {
       this.spawnLoot(this.rollLoot(), pt.x, pt.z);
     }
     this.spawnMobs();
+    let ti = 0, inTeam = 0;
+    for (const p of this.players.values()) { p.team = ti; if (++inTeam >= this.mode.teamSize) { inTeam = 0; ti++; } }
+    this.teamScores = {};
+    if (this.mode.timeLimit) this.matchEndsAt = Date.now() + this.mode.timeLimit * 1000;
+    if (this.mode.id === 'practice') { this.storm.state = 'idle'; this.storm.dps = 0; }
     for (const p of this.players.values()) { p.x = this.bus.x; p.y = this.bus.y; p.z = this.bus.z; }
     this.fire('matchStart', {
       roomId: 'solo', bus: this.bus,
       pois: this.world.pois, buildings: this.world.buildings, trees: this.world.trees, rocks: this.world.rocks,
       loot: [...this.loot.values()], totalFighters: this.totalFighters, you: this.myId,
+      mode: this.mode.id, modeName: this.mode.name, teamSize: this.mode.teamSize, team: me.team,
     });
     this.toHuman('selfUpdate', this.publicSelf(me));
     this.timer = setInterval(() => this.tick(), 50);
@@ -364,7 +385,7 @@ export class SoloEngine {
   }
   handleShoot({ dir, origin } = {}) {
     const p = this.human();
-    if (!p || !p.alive || p.inBus || !dir) return;
+    if (!p || !p.alive || p.downed || p.inBus || !dir) return;
     const w = this.weaponOf(p);
     if (!w) return;
     const now = Date.now();
@@ -527,6 +548,7 @@ export class SoloEngine {
   // ---------- damage / elimination ----------
   applyDamage(target, attacker, amount, weaponName, headshot, fromLabel) {
     if (!target.alive || this.phase === 'ended') return;
+    if (attacker && attacker !== target && this.mode.teamSize > 1 && attacker.team === target.team) return; // no friendly fire
     let dmg = amount;
     if (target.shield > 0) {
       const absorbed = Math.min(target.shield, dmg);
@@ -535,6 +557,7 @@ export class SoloEngine {
     target.health -= dmg;
     if (attacker && attacker !== target) {
       attacker.damageDealt += amount;
+      target.lastAttackerId = attacker.id;
       if (!attacker.isBot) this.toHuman('hitmarker', { damage: Math.round(amount), headshot: !!headshot, shieldHit: target.shield > 0 });
     }
     if (!target.isBot) {
@@ -542,23 +565,45 @@ export class SoloEngine {
     }
     if (target.health <= 0) {
       target.health = 0;
-      this.eliminate(target, attacker, weaponName);
+      this.lethalHit(target, attacker, weaponName);
     }
+  }
+  lethalHit(target, attacker, weaponName) {
+    if (target.downed) { this.eliminate(target, attacker, weaponName); return; }
+    if (this.mode.downed && this.teammates(target).some(o => o.alive && !o.downed)) {
+      target.downed = true;
+      target.health = 40;
+      target.shield = 0;
+      target.reviveProgress = 0;
+      this.emitAll('killfeed', { killer: attacker ? attacker.username : null, victim: target.username, weapon: weaponName || 'Storm', downed: true });
+      if (attacker && !attacker.isBot) this.toHuman('youDowned', { victim: target.username });
+      if (!target.isBot) this.toHuman('youAreDowned', { by: attacker ? attacker.username : (weaponName || 'the storm') });
+      return;
+    }
+    this.eliminate(target, attacker, weaponName);
   }
   eliminate(target, killer, weaponName) {
     if (!target.alive) return;
     target.alive = false;
+    target.downed = false;
+    target.reviveProgress = 0;
     target.placement = this.alive().length + 1;
+    if (this.mode.teamSize > 1 && !this.teammates(target).some(o => o.alive)) {
+      const tp = this.teamsAlive() + 1;
+      for (const o of this.players.values()) if (o.team === target.team) o.teamPlacement = tp;
+      target.teamPlacement = tp;
+    }
     if (killer && killer !== target) {
       killer.kills += 1;
       if (!killer.isBot) this.toHuman('youGotKill', { kills: killer.kills, victim: target.username });
+      if (this.mode.scoreTarget) this.teamScores[killer.team] = (this.teamScores[killer.team] || 0) + 1;
       // +30 V-Bucks per elimination (accounts only; guests never progress)
-      if (!killer.isBot && !this.me.guest) {
+      if (this.mode.rewards && !killer.isBot && !this.me.guest) {
         this.toHuman('vbucks', { amount: 30, total: (this.me.vbucks || 0) + 30 * killer.kills });
       }
     }
-    // drop the victim's gear as loot
-    for (let i = 1; i < target.inventory.length; i++) {
+    // drop the victim's gear as loot (respawn modes keep loadouts)
+    if (!this.mode.respawn) for (let i = 1; i < target.inventory.length; i++) {
       const s = target.inventory[i];
       if (!s) continue;
       const item = this.spawnLoot(s.kind === 'weapon' ? { kind: 'weapon', weaponId: s.weaponId, rarity: s.rarity } : { kind: 'item', itemId: s.itemId }, target.x + (Math.random() - 0.5) * 4, target.z + (Math.random() - 0.5) * 4);
@@ -568,22 +613,34 @@ export class SoloEngine {
     this.emitAll('playerDied', { id: target.id, placement: target.placement });
     if (!target.isBot) {
       this.humanDeadAt = Date.now();
-      this.toHuman('eliminated', { placement: target.placement, kills: target.kills, damage: Math.round(target.damageDealt), totalFighters: this.totalFighters });
+      this.toHuman('eliminated', { placement: this.mode.teamSize > 1 && target.teamPlacement ? target.teamPlacement : target.placement, teamPlacement: target.teamPlacement || 0, teamAlive: this.teammates(target).some(o => o.alive), kills: target.kills, damage: Math.round(target.damageDealt), totalFighters: this.totalFighters });
     }
-    if (target.isBot) this.players.delete(target.id);
+    if (this.mode.respawn) target.respawnAt = Date.now() + 4000;
+    else if (target.isBot) this.players.delete(target.id);
+    if (this.mode.scoreTarget && killer && (this.teamScores[killer.team] || 0) >= this.mode.scoreTarget) { this.endTeamMatch(killer.team); return; }
     this.checkWin();
   }
   checkWin() {
-    const alive = this.alive();
-    if (this.phase !== 'ended' && alive.length <= 1 && this.totalFighters > 1) {
+    if (this.phase === 'ended' || this.mode.respawn) return;
+    const aliveTeams = new Set(this.alive().map(p => p.team));
+    if (aliveTeams.size <= 1 && this.totalFighters > 1) {
       this.phase = 'ended';
-      const winner = alive[0];
+      const winTeam = [...aliveTeams][0];
+      const winners = this.alive().filter(p => p.team === winTeam);
+      const winner = winners[0];
       if (winner) {
-        winner.placement = 1;
-        this.emitAll('matchEnd', { winner: winner.username, winnerId: winner.id, isBot: winner.isBot });
-        if (!winner.isBot) this.toHuman('victory', { kills: winner.kills, damage: Math.round(winner.damageDealt) });
+        for (const w of winners) { w.placement = 1; w.teamPlacement = 1; }
+        this.emitAll('matchEnd', { winner: this.mode.teamSize > 1 ? 'Team ' + (winTeam + 1) : winner.username, winnerId: winner.id, winTeam, isBot: winner.isBot });
+        for (const w of winners) if (!w.isBot) this.toHuman('victory', { kills: w.kills, damage: Math.round(w.damageDealt), teamWin: this.mode.teamSize > 1 });
       }
     }
+  }
+  endTeamMatch(winTeam) {
+    if (this.phase === 'ended') return;
+    this.phase = 'ended';
+    for (const p of this.players.values()) p.teamPlacement = p.team === winTeam ? 1 : 2;
+    this.emitAll('matchEnd', { winner: 'Team ' + (winTeam + 1), winTeam, isBot: false, scores: this.teamScores });
+    if (this.human() && this.human().team === winTeam) this.toHuman('victory', { kills: this.human().kills, damage: Math.round(this.human().damageDealt), teamWin: true, scores: this.teamScores });
   }
   damageMob(mob, attacker, dmg, headshot) {
     mob.hp -= dmg;
@@ -698,10 +755,15 @@ export class SoloEngine {
     let enemy = null, enemyD = 1e9;
     for (const o of this.players.values()) {
       if (o === bot || !o.alive || o.inBus || o.skydiving) continue;
+      if (this.mode.teamSize > 1 && o.team === bot.team) continue; // never target teammates
+      if (o.downed && enemy && !enemy.downed) continue;
       const d = dist2D(bot.x, bot.z, o.x, o.z);
       if (d < enemyD) { enemyD = d; enemy = o; }
     }
     if (!enemy || enemyD > sk.engage) enemy = null;
+    if (bot.downed) return; // downed bots wait for a revive
+    const downMate = this.teammates(bot).find(o => o.alive && o.downed);
+    if (downMate && (!enemy || enemyD > 34)) { this.moveToward(bot, downMate.x, downMate.z, 9); bot.y = terrainHeight(bot.x, bot.z); return; }
     if (enemy) {
       if (bot.foeId !== enemy.id) { bot.foeId = enemy.id; bot.foeSince = now; }
     } else bot.foeId = null;
@@ -807,6 +869,7 @@ export class SoloEngine {
   updateStorm(dt) {
     const s = this.storm;
     if (s.state === 'idle') return;
+    if (this.mode && this.mode.stormDpsScale === 0) { s.dps = 0; return; } // practice: storm never hurts
     s.timer -= dt;
     if (s.state === 'waiting') {
       const conf = STORM_PHASES[s.phaseIdx];
@@ -848,7 +911,7 @@ export class SoloEngine {
           if (!p.isBot) this.toHuman('forceJump', {});
         }
         this.phase = 'playing';
-        this.storm.state = 'waiting'; this.storm.timer = STORM_PHASES[0].wait; this.storm.phaseIdx = 0;
+        if (this.mode.id !== 'practice') { this.storm.state = 'waiting'; this.storm.timer = STORM_PHASES[0].wait; this.storm.phaseIdx = 0; }
         this.storm.tradius = STORM_PHASES[0].radius;
       }
     }
@@ -857,15 +920,46 @@ export class SoloEngine {
       for (const p of this.players.values()) if (p.isBot && p.alive) this.botThink(p);
       this.updateMobs(Date.now());
       const now = Date.now();
+      // game-mode ticking (mirror of server)
+      for (const p of this.players.values()) {
+        if (p.downed && p.alive) {
+          p.health -= 0.1;
+          let reviver = null;
+          for (const o of this.players.values()) {
+            if (o.team !== p.team || o.id === p.id || !o.alive || o.downed || o.inBus || o.skydiving) continue;
+            if (dist2D(p.x, p.z, o.x, o.z) < 3.5 && (o.isBot || o.revivingId === p.id)) { reviver = o; break; }
+          }
+          if (reviver) {
+            p.reviveProgress += 0.05;
+            if (p.reviveProgress >= 5) {
+              p.downed = false; p.health = 30; p.reviveProgress = 0;
+              this.emitAll('killfeed', { revived: p.username, by: reviver.username });
+              if (!p.isBot) this.toHuman('youWereRevived', { by: reviver.username });
+              if (!reviver.isBot) this.toHuman('youRevived', { mate: p.username });
+            }
+          } else p.reviveProgress = Math.max(0, p.reviveProgress - 0.15);
+          if (p.health <= 0) { p.health = 0; const atk = p.lastAttackerId ? this.players.get(p.lastAttackerId) : null; this.eliminate(p, atk, 'bled out'); }
+        }
+        if (this.mode.respawn && !p.alive && p.respawnAt && now >= p.respawnAt && this.phase !== 'ended') {
+          p.respawnAt = 0; p.alive = true; p.health = 100; p.shield = Math.max(p.shield, 25);
+          p.x = this.storm.cx + (Math.random() - 0.5) * 320; p.z = this.storm.cz + (Math.random() - 0.5) * 320;
+          p.y = 230; p.skydiving = true; p.gliding = true; p.inBus = false;
+          if (!p.isBot) this.toHuman('respawned', {});
+        }
+      }
+      if (this.mode.id === 'rumble' && this.phase === 'playing' && this.matchEndsAt && now >= this.matchEndsAt) {
+        const t0 = this.teamScores[0] || 0, t1 = this.teamScores[1] || 0;
+        this.endTeamMatch(t0 >= t1 ? 0 : 1);
+      }
       for (const p of this.alive()) {
         if (p.inBus) continue;
         if (now - p.lastStormTick >= 1000) {
           p.lastStormTick = now;
           const d = dist2D(p.x, p.z, this.storm.cx, this.storm.cz);
           if (d > this.storm.radius && this.storm.dps > 0) {
-            p.health -= this.storm.dps;
-            if (!p.isBot) this.toHuman('youTookDamage', { health: p.health, shield: p.shield, from: 'Storm' });
-            if (p.health <= 0) { p.health = 0; this.eliminate(p, null, 'Storm'); }
+            p.health -= this.storm.dps * this.mode.stormDpsScale;
+            if (!p.isBot) this.toHuman('youTookDamage', { health: Math.max(0, p.health), shield: p.shield, from: 'Storm' });
+            if (p.health <= 0) { p.health = 0; this.lethalHit(p, null, 'Storm'); }
           }
         }
       }
@@ -873,10 +967,10 @@ export class SoloEngine {
     const snap = {
       ts: Date.now(), phase: this.phase, bus: { x: this.bus.x, y: this.bus.y, z: this.bus.z },
       storm: { cx: this.storm.cx, cz: this.storm.cz, radius: this.storm.radius, state: this.storm.state, timer: Math.ceil(this.storm.timer), dps: this.storm.dps },
-      aliveCount: this.alive().length,
+      aliveCount: this.alive().length, mode: this.mode.id, scores: this.teamScores, endsIn: this.matchEndsAt ? Math.max(0, Math.ceil((this.matchEndsAt - Date.now()) / 1000)) : 0, teamsAlive: this.teamsAlive ? this.teamsAlive() : 0,
       players: [...this.players.values()].filter(p => p.alive || p.inBus).map(p => ({
         id: p.id, u: p.username, x: +p.x.toFixed(1), y: +p.y.toFixed(1), z: +p.z.toFixed(1), yaw: +p.yaw.toFixed(2), pitch: +(p.pitch || 0).toFixed(2),
-        hp: Math.ceil(p.health), sh: Math.ceil(p.shield), bot: p.isBot, color: p.color, char: p.character, armor: p.armor, enemy: p.enemy, sky: p.skydiving, glide: p.gliding, bus: p.inBus, slot: p.slot,
+        hp: Math.ceil(p.health), sh: Math.ceil(p.shield), bot: p.isBot, color: p.color, char: p.character, armor: p.armor, enemy: p.enemy, sky: p.skydiving, glide: p.gliding, bus: p.inBus, slot: p.slot, team: p.team, downed: !!p.downed, rev: +((p.reviveProgress || 0) / 5).toFixed(2),
         weapon: p.inventory[p.slot] && p.inventory[p.slot].kind === 'weapon' ? p.inventory[p.slot].weaponId : 'pickaxe',
       })),
       mobs: [...this.mobs.values()].map(m => ({ id: m.id, k: m.kind, x: +m.x.toFixed(1), y: +m.y.toFixed(1), z: +m.z.toFixed(1), yaw: +m.yaw.toFixed(2), hp: Math.ceil(m.hp) })),
@@ -957,13 +1051,14 @@ export class SoloSocket {
   emit(ev, data) {
     switch (ev) {
       case 'queue':
-        this.ensureEngine().then(e => e.queue()).catch(() => this.fire('chat', { user: 'Dropzone X', text: '⚠️ Could not load the island data — check your connection and try again.' }));
+        this.ensureEngine().then(e => e.queue(data)).catch(() => this.fire('chat', { user: 'Dropzone X', text: '⚠️ Could not load the island data — check your connection and try again.' }));
         break;
       case 'leaveQueue': this.engine && this.engine.leaveQueue(); break;
       case 'chat': this.sendChat(String(data || '').slice(0, 120)); break;
       case 'move': this.engine && this.engine.handleMove(data); break;
       case 'jump': this.engine && this.engine.handleJump(); break;
       case 'shoot': this.engine && this.engine.handleShoot(data); break;
+      case 'revive': { const p = this.engine && this.engine.human(); if (p) p.revivingId = data && data.active ? String(data.targetId || '') : null; break; }
       case 'melee': this.engine && this.engine.handleMelee(data); break;
       case 'reload': this.engine && this.engine.handleReload(); break;
       case 'pickup': this.engine && this.engine.handlePickup(data); break;

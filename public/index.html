@@ -143,6 +143,15 @@
         <div class="hero-badge">CHAPTER 2 · REBORN — THIRD-PERSON UPDATE</div>
         <h1>SOLO BATTLE ROYALE</h1>
         <p>Drop from the Battle Bus, loot up, build cover and be the last one standing on Dropzone Island.</p>
+        <label class="mode-pick">Game mode
+          <select id="modeSelect">
+            <option value="solo">Solo — last one standing</option>
+            <option value="duos">Duos — 2-player teams · knock &amp; revive</option>
+            <option value="squads">Squads — 4-player teams · knock &amp; revive</option>
+            <option value="rumble">Team Rumble — respawns · first to 25 elims</option>
+            <option value="practice">Practice — no storm · instant respawn · no rewards</option>
+          </select>
+        </label>
         <button id="btnPlay" class="btn play">▶ &nbsp;PLAY</button>
         <div id="queueBox" class="hidden">
           <div class="queue-anim">Finding match<span class="dots"></span></div>
@@ -240,6 +249,8 @@
   <div id="damageVignette"></div>
   <div id="dmgDir"></div>
   <div id="lowHealth"></div>
+  <div id="teamHud"></div>
+  <div id="spectateBanner" class="hidden">👁️ SPECTATING — YOUR TEAM FIGHTS ON</div>
 
   <div class="hud-top-center">
     <div id="compassStrip"><div id="compassTape"></div><div class="compass-needle">▼</div></div>
